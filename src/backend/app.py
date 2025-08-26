@@ -98,7 +98,7 @@ def preview_file(user_id: str, filename: str):
 
 
 @app.post('/process')
-async def process_user_files(user_id: str = "default"):
+async def process_user_files(user_id: str = Form("default")):
     """Process all files found in the user's input directory using the existing process_document.py logic."""
     _, input_dir, output_dir = get_user_dirs(user_id)
     files = [p for p in sorted(input_dir.iterdir()) if p.is_file()]

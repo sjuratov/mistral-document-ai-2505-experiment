@@ -11,13 +11,31 @@ st.set_page_config(page_title='Document AI (multi-user prototype)')
 
 st.title('Document AI - multi-user prototype')
 
-st.sidebar.header('User')
-user_id = st.sidebar.text_input('User ID', value='default')
-if not user_id:
-    user_id = 'default'
+st.sidebar.header('User Login')
 
-st.sidebar.write('Active user:')
-st.sidebar.code(user_id)
+# Initialize session state for logged in user
+if 'logged_in_user' not in st.session_state:
+    st.session_state.logged_in_user = 'default'
+
+# Display current logged in user
+st.sidebar.markdown("**Currently logged in as:**")
+st.sidebar.markdown(f"🔐 **{st.session_state.logged_in_user}**")
+st.sidebar.markdown("---")
+
+# Login as different user section
+st.sidebar.markdown("**Login as different user:**")
+new_user_input = st.sidebar.text_input('Enter username:', placeholder='e.g., john_doe, admin, user123')
+
+if st.sidebar.button('Login'):
+    if new_user_input.strip():
+        st.session_state.logged_in_user = new_user_input.strip()
+        st.sidebar.success(f"Logged in as: {st.session_state.logged_in_user}")
+        st.rerun()
+    else:
+        st.sidebar.error("Please enter a username")
+
+# Use the logged in user for all API calls
+user_id = st.session_state.logged_in_user
 
 st.header('Upload files')
 uploaded_files = st.file_uploader('Choose one or more files', accept_multiple_files=True)
