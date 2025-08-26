@@ -1,7 +1,6 @@
 import os
 import sys
 import shutil
-import uuid
 from pathlib import Path
 from typing import List
 
@@ -22,47 +21,61 @@ app = FastAPI(title="Document AI - Backend")
 # Allow CORS from local frontend
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:8501", "http://localhost:8502"],
+    allow_origins=["http://localhost:8501"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-STORAGE_ROOT = REPO_ROOT / 'src_storage'
+STORAGE_ROOT = Path(__file__).parent / 'documents'
 STORAGE_ROOT.mkdir(exist_ok=True)
 
 
-def get_session_dirs(session_id: str):
-    base = STORAGE_ROOT / session_id
+def get_user_dirs(user_id: str):
+    base = STORAGE_ROOT / user_id
     input_dir = base / 'input'
     output_dir = base / 'output'
+    images_dir = output_dir / 'images'
     input_dir.mkdir(parents=True, exist_ok=True)
     output_dir.mkdir(parents=True, exist_ok=True)
+    images_dir.mkdir(parents=True, exist_ok=True)
     return base, input_dir, output_dir
 
 
 @app.post('/upload')
-async def upload_files(session_id: str = Form(None), files: List[UploadFile] = File(...)):
-    """Upload one or more files for a session. If session_id is not provided one will be created and returned."""
-    if not session_id:
-        session_id = uuid.uuid4().hex
-    _, input_dir, _ = get_session_dirs(session_id)
+async def upload_files(user_id: str = Form("default"), files: List[UploadFile] = File(...)):
+    """Upload one or more files for a user. Uses 'default' user if not specified."""
+    _, input_dir, _ = get_user_dirs(user_id)
 
     saved = []
     for uf in files:
-        dest = input_dir / uf.filename
-        # save file
+        # Handle potential filename conflicts by adding timestamp and random suffix
+        original_filename = uf.filename
+        filename_stem = Path(original_filename).stem
+        filename_suffix = Path(original_filename).suffix
+        
+        # Create a unique filename to avoid conflicts in multi-user scenarios
+        counter = 1
+        dest = input_dir / original_filename
+        
+        # If file already exists, generate a unique name
+        while dest.exists():
+            unique_filename = f"{filename_stem}_{counter}{filename_suffix}"
+            dest = input_dir / unique_filename
+            counter += 1
+        
+        # Save file
         async with aiofiles.open(dest, 'wb') as out_f:
             content = await uf.read()
             await out_f.write(content)
-        saved.append(uf.filename)
+        saved.append(dest.name)
 
-    return JSONResponse({'session_id': session_id, 'uploaded': saved})
+    return JSONResponse({'user_id': user_id, 'uploaded': saved})
 
 
 @app.get('/list')
-def list_uploaded(session_id: str):
-    base, input_dir, output_dir = get_session_dirs(session_id)
+def list_uploaded(user_id: str = "default"):
+    base, input_dir, output_dir = get_user_dirs(user_id)
     files = []
     for p in sorted(input_dir.iterdir()):
         if p.is_file():
@@ -71,12 +84,12 @@ def list_uploaded(session_id: str):
     for p in sorted(output_dir.iterdir()):
         if p.is_file():
             outputs.append(p.name)
-    return {'session_id': session_id, 'uploaded': files, 'outputs': outputs}
+    return {'user_id': user_id, 'uploaded': files, 'outputs': outputs}
 
 
-@app.get('/preview/{session_id}/{filename}')
-def preview_file(session_id: str, filename: str):
-    _, input_dir, _ = get_session_dirs(session_id)
+@app.get('/preview/{user_id}/{filename}')
+def preview_file(user_id: str, filename: str):
+    _, input_dir, _ = get_user_dirs(user_id)
     path = input_dir / filename
     if not path.exists():
         raise HTTPException(status_code=404, detail='File not found')
@@ -85,9 +98,9 @@ def preview_file(session_id: str, filename: str):
 
 
 @app.post('/process')
-async def process_session(session_id: str):
-    """Process all files found in the session input directory using the existing process_document.py logic."""
-    _, input_dir, output_dir = get_session_dirs(session_id)
+async def process_user_files(user_id: str = "default"):
+    """Process all files found in the user's input directory using the existing process_document.py logic."""
+    _, input_dir, output_dir = get_user_dirs(user_id)
     files = [p for p in sorted(input_dir.iterdir()) if p.is_file()]
     if not files:
         return {'processed': 0, 'message': 'No files to process'}
@@ -114,8 +127,8 @@ async def process_session(session_id: str):
 
 
 @app.get('/results')
-def list_results(session_id: str):
-    _, _, output_dir = get_session_dirs(session_id)
+def list_results(user_id: str = "default"):
+    _, _, output_dir = get_user_dirs(user_id)
     results = []
     if output_dir.exists():
         for p in sorted(output_dir.rglob('*')):
@@ -123,17 +136,17 @@ def list_results(session_id: str):
                 # show relative path under output
                 rel = p.relative_to(output_dir)
                 results.append(str(rel).replace('\\', '/'))
-    return {'session_id': session_id, 'results': results}
+    return {'user_id': user_id, 'results': results}
 
 
 @app.get('/download')
-def download_results(session_id: str):
-    _, _, output_dir = get_session_dirs(session_id)
+def download_results(user_id: str = "default"):
+    _, _, output_dir = get_user_dirs(user_id)
     if not output_dir.exists():
-        raise HTTPException(status_code=404, detail='No results for session')
+        raise HTTPException(status_code=404, detail='No results for user')
 
     # create a zip archive of the output directory
-    archive_name = STORAGE_ROOT / f'{session_id}_results'
+    archive_name = STORAGE_ROOT / f'{user_id}_results'
     # remove previous archives if present
     for ext in ('.zip', '.tar', '.gztar'):
         p = STORAGE_ROOT / (archive_name.name + ext)
@@ -147,13 +160,13 @@ def download_results(session_id: str):
     zip_path = Path(str(archive_name) + '.zip')
     if not zip_path.exists():
         raise HTTPException(status_code=500, detail='Failed to create archive')
-    return FileResponse(zip_path, media_type='application/zip', filename=f'{session_id}_results.zip')
+    return FileResponse(zip_path, media_type='application/zip', filename=f'{user_id}_results.zip')
 
 
 @app.get('/download/file')
-def download_file(session_id: str, path: str):
+def download_file(user_id: str = "default", path: str = ""):
     # path is relative path under output dir
-    _, _, output_dir = get_session_dirs(session_id)
+    _, _, output_dir = get_user_dirs(user_id)
     target = output_dir / Path(path)
     if not target.exists() or not target.is_file():
         raise HTTPException(status_code=404, detail='File not found')
