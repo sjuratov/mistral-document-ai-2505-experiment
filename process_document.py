@@ -6,6 +6,8 @@ import requests
 from dotenv import load_dotenv
 from PIL import Image
 import re
+from rich.progress import Progress, SpinnerColumn, BarColumn, TextColumn, TimeElapsedColumn, TimeRemainingColumn
+from rich.console import Console
 
 # Load environment variables from .env file
 load_dotenv()
@@ -147,15 +149,27 @@ def process_all(input_dir='documents/input', output_dir='documents/output'):
         print(f"Input directory does not exist: {input_dir}")
         return
     os.makedirs(output_dir, exist_ok=True)
-    files = sorted(os.listdir(input_dir))
+    files = [f for f in sorted(os.listdir(input_dir)) if os.path.isfile(os.path.join(input_dir, f))]
     processed = 0
-    for fn in files:
-        fp = os.path.join(input_dir, fn)
-        if os.path.isfile(fp):
+    console = Console()
+    with Progress(
+        SpinnerColumn(),
+        TextColumn("{task.fields[filename]}", justify="left"),
+        BarColumn(),
+        TextColumn("{task.completed}/{task.total}"),
+        TimeElapsedColumn(),
+        TimeRemainingColumn(),
+        console=console,
+    ) as progress:
+        task = progress.add_task("processing", total=len(files), filename="")
+        for fn in files:
+            progress.update(task, filename=f"Processing {processed + 1}/{len(files)}: {fn}")
+            fp = os.path.join(input_dir, fn)
             ok = process_file(fp, output_dir)
             if ok:
                 processed += 1
-    print(f"Processed {processed} file(s) from {input_dir} -> {output_dir}")
+            progress.advance(task)
+    console.log(f"Processed {processed} file(s) from {input_dir} -> {output_dir}")
 
     # After generating outputs, try to fix existing markdown image links to point to ./images/<file>
     try:
