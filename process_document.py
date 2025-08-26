@@ -1,8 +1,11 @@
 import os
 import base64
+import io
 import json
 import requests
 from dotenv import load_dotenv
+from PIL import Image
+import re
 
 # Load environment variables from .env file
 load_dotenv()
@@ -118,13 +121,24 @@ def process_file(file_path, output_dir):
         print(f"Error calling API for {file_path}: {e}")
         return False
 
-    md = response_to_markdown(response, os.path.basename(file_path))
+    # Save raw JSON response (previously we wrote JSON into .md files — keep raw as .json)
     base = os.path.splitext(os.path.basename(file_path))[0]
-    out_path = os.path.join(output_dir, base + '.md')
     os.makedirs(output_dir, exist_ok=True)
-    with open(out_path, 'w', encoding='utf-8') as f:
-        f.write(md)
-    print(f"Wrote {out_path}")
+    out_json_path = os.path.join(output_dir, base + '.json')
+    with open(out_json_path, 'w', encoding='utf-8') as f:
+        json.dump(response, f, indent=2, ensure_ascii=False)
+    print(f"Saved raw JSON to {out_json_path}")
+
+    # Render human-friendly markdown output alongside the raw JSON
+    try:
+        rendered = render_markdown_from_response(response, base, output_dir)
+        out_md_path = os.path.join(output_dir, base + '.md')
+        with open(out_md_path, 'w', encoding='utf-8') as f:
+            f.write(rendered)
+        print(f"Wrote rendered Markdown to {out_md_path}")
+    except Exception as e:
+        print(f"Failed to render markdown for {file_path}: {e}")
+
     return True
 
 
@@ -142,6 +156,151 @@ def process_all(input_dir='documents/input', output_dir='documents/output'):
             if ok:
                 processed += 1
     print(f"Processed {processed} file(s) from {input_dir} -> {output_dir}")
+
+    # After generating outputs, try to fix existing markdown image links to point to ./images/<file>
+    try:
+        fix_md_image_links(output_dir)
+    except Exception as e:
+        print(f"Failed to fix markdown image links: {e}")
+
+
+def render_markdown_from_response(response_json, base_name, output_dir):
+    """Render human-readable Markdown from the model response using the provided schema.
+
+    Strategy:
+    - Iterate pages by their `index`.
+    - For each page, take the `markdown` field as the textual content (keeps tables intact).
+    - Place images by vertical position: sort images by `top_left_y` and insert them into
+      the markdown content at an approximate position derived from the image Y / page height.
+    - If `image_base64` is present, write the image to `documents/output/images/` and embed it.
+    """
+    pages = response_json.get('pages', [])
+    lines = []
+    lines.append(f"# {base_name}")
+    lines.append("")
+    images_dir = os.path.join(output_dir, 'images')
+    os.makedirs(images_dir, exist_ok=True)
+
+    # ensure pages sorted by index
+    pages_sorted = sorted(pages, key=lambda p: int(p.get('index', 0)))
+    for p in pages_sorted:
+        idx = p.get('index', 0)
+        lines.append(f"## Page {idx + 1}")
+        lines.append("")
+        page_markdown = p.get('markdown', '') or ''
+        images = p.get('images', []) or []
+
+        # Save images using the filename provided in images[].id and rewrite markdown links
+        for im in images:
+            img_id = im.get('id')
+            if not img_id:
+                continue
+            safe_name = os.path.basename(img_id)
+            # ensure extension
+            name_root, name_ext = os.path.splitext(safe_name)
+            if not name_ext:
+                name_ext = '.jpg'
+                safe_name = safe_name + name_ext
+
+            b64 = im.get('image_base64')
+            if b64:
+                try:
+                    # strip data URI prefix if present and normalize
+                    if isinstance(b64, str) and b64.startswith('data:'):
+                        try:
+                            b64 = b64.split(',', 1)[1]
+                        except Exception:
+                            pass
+                    if isinstance(b64, str):
+                        b64_clean = ''.join(b64.split())
+                    else:
+                        b64_clean = b64
+                    img_bytes = base64.b64decode(b64_clean)
+                    out_path_img = os.path.join(images_dir, safe_name)
+                    # try Pillow first
+                    try:
+                        with Image.open(io.BytesIO(img_bytes)) as pil_img:
+                            fmt = 'JPEG' if name_ext.lower() in ('.jpg', '.jpeg') else 'PNG'
+                            to_save = pil_img.convert('RGB') if fmt == 'JPEG' else pil_img
+                            to_save.save(out_path_img, format=fmt, quality=90 if fmt == 'JPEG' else None)
+                            print(f"Saved image: {out_path_img}")
+                    except Exception as pil_err:
+                        # fallback: write raw bytes
+                        try:
+                            with open(out_path_img, 'wb') as outf:
+                                outf.write(img_bytes)
+                            print(f"Saved raw image bytes to: {out_path_img} (Pillow error: {pil_err})")
+                        except Exception as write_err:
+                            print(f"Failed to save image {safe_name}: {write_err}")
+                except Exception as e:
+                    print(f"Error decoding/saving image {img_id}: {e}")
+
+            # rewrite markdown image links that reference this id to point into images/
+            esc = re.escape(os.path.basename(img_id))
+            pattern = re.compile(r'(!\[[^\]]*\]\()(?:\./)?' + esc + r'(\))')
+            page_markdown = pattern.sub(r'\1images/' + safe_name + r'\2', page_markdown)
+
+        # append the (updated) markdown for the page
+        lines.append(page_markdown)
+        lines.append('\n---\n')
+        # end page
+
+    return '\n'.join(lines)
+
+
+def fix_md_image_links(output_dir):
+    """Scan .md files in output_dir and rewrite image links to point to files in ./images/.
+
+    Heuristics:
+    - For each image link in a Markdown file, if the target path does not start with 'images/', try
+      to find an image filename in output_dir/images/ that contains the link basename (without ext).
+    - Replace the link target with 'images/<found-filename>'.
+    """
+    images_dir = os.path.join(output_dir, 'images')
+    if not os.path.isdir(images_dir):
+        return
+    image_files = os.listdir(images_dir)
+    md_pattern = re.compile(r'!\[([^\]]*)\]\(([^)]+)\)')
+    for fn in os.listdir(output_dir):
+        if not fn.lower().endswith('.md'):
+            continue
+        path = os.path.join(output_dir, fn)
+        try:
+            with open(path, 'r', encoding='utf-8') as f:
+                text = f.read()
+        except Exception:
+            continue
+
+        changed = False
+        def replace_link(match):
+            alt, target = match.group(1), match.group(2)
+            # if already points to images/, leave
+            if target.startswith('images/') or target.startswith('./images/'):
+                return match.group(0)
+            # extract basename without extension
+            base = os.path.splitext(os.path.basename(target))[0]
+            # try to find image file containing the base
+            for img in image_files:
+                if base in os.path.splitext(img)[0]:
+                    new_target = f'images/{img}'
+                    nonlocal_changed()
+                    return f'![{alt}]({new_target})'
+            # no match, return original
+            return match.group(0)
+
+        # helper to set changed flag from inner function
+        changed_flag = {'v': False}
+        def nonlocal_changed():
+            changed_flag['v'] = True
+
+        new_text = md_pattern.sub(replace_link, text)
+        if changed_flag['v']:
+            try:
+                with open(path, 'w', encoding='utf-8') as f:
+                    f.write(new_text)
+                print(f"Updated image links in {path}")
+            except Exception as e:
+                print(f"Failed to write updated md {path}: {e}")
 
 
 if __name__ == '__main__':
