@@ -141,15 +141,15 @@ def list_results(user_id: str = "default"):
 
 @app.get('/download')
 def download_results(user_id: str = "default"):
-    _, _, output_dir = get_user_dirs(user_id)
+    base, _, output_dir = get_user_dirs(user_id)
     if not output_dir.exists():
         raise HTTPException(status_code=404, detail='No results for user')
 
-    # create a zip archive of the output directory
-    archive_name = STORAGE_ROOT / f'{user_id}_results'
-    # remove previous archives if present
+    # create a zip archive of the output directory inside the user's folder
+    archive_name = base / f'{user_id}_results'
+    # remove previous archives in the user's folder if present
     for ext in ('.zip', '.tar', '.gztar'):
-        p = STORAGE_ROOT / (archive_name.name + ext)
+        p = base / (archive_name.name + ext)
         if p.exists():
             try:
                 p.unlink()
